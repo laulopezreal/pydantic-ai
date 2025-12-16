@@ -13,6 +13,7 @@ from typing import Any, Literal, cast, overload
 from pydantic import ValidationError
 from pydantic_core import to_json
 from typing_extensions import assert_never, deprecated
+from tiktoken import Encoding, encoding_for_model, get_encoding
 
 from .. import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from .._output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
@@ -477,6 +478,34 @@ class OpenAIChatModel(Model):
         model_response = self._process_response(response)
         return model_response
 
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> usage.RequestUsage:
+        model_settings, model_request_parameters = self.prepare_request(
+            model_settings,
+            model_request_parameters,
+        )
+
+        kwargs = await self._build_chat_completion_kwargs(
+            messages,
+            False,
+            cast(OpenAIChatModelSettings, model_settings or {}),
+            model_request_parameters,
+        )
+        payload = self._token_count_payload(kwargs)
+        encoding = self._token_encoding()
+        json_payload = json.dumps(payload, separators=(',', ':'), ensure_ascii=False)
+
+        if encoding is None:
+            token_count = len(json_payload)
+        else:
+            token_count = len(encoding.encode(json_payload))
+
+        return usage.RequestUsage(input_tokens=token_count)
+
     @asynccontextmanager
     async def request_stream(
         self,
@@ -521,8 +550,26 @@ class OpenAIChatModel(Model):
         model_settings: OpenAIChatModelSettings,
         model_request_parameters: ModelRequestParameters,
     ) -> chat.ChatCompletion | AsyncStream[ChatCompletionChunk]:
+        kwargs = await self._build_chat_completion_kwargs(messages, stream, model_settings, model_request_parameters)
+        try:
+            return await self.client.chat.completions.create(**kwargs)
+        except APIStatusError as e:
+            if (status_code := e.status_code) >= 400:
+                raise ModelHTTPError(status_code=status_code, model_name=self.model_name, body=e.body) from e
+            raise  # pragma: lax no cover
+        except APIConnectionError as e:
+            raise ModelAPIError(model_name=self.model_name, message=e.message) from e
+
+    async def _build_chat_completion_kwargs(
+        self,
+        messages: list[ModelMessage],
+        stream: bool,
+        model_settings: OpenAIChatModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> dict[str, Any]:
         tools = self._get_tools(model_request_parameters)
         web_search_options = self._get_web_search_options(model_request_parameters)
+        settings = dict(model_settings)
 
         if not tools:
             tool_choice: Literal['none', 'required', 'auto'] | None = None
@@ -548,47 +595,78 @@ class OpenAIChatModel(Model):
 
         unsupported_model_settings = OpenAIModelProfile.from_profile(self.profile).openai_unsupported_model_settings
         for setting in unsupported_model_settings:
-            model_settings.pop(setting, None)
+            settings.pop(setting, None)
 
+        extra_headers = dict(settings.get('extra_headers', {}))
+        extra_headers.setdefault('User-Agent', get_user_agent())
+
+        kwargs: dict[str, Any] = {
+            'model': self.model_name,
+            'messages': openai_messages,
+            'parallel_tool_calls': settings.get('parallel_tool_calls', OMIT),
+            'tools': tools or OMIT,
+            'tool_choice': tool_choice or OMIT,
+            'stream': stream,
+            'stream_options': {'include_usage': True} if stream else OMIT,
+            'stop': settings.get('stop_sequences', OMIT),
+            'max_completion_tokens': settings.get('max_tokens', OMIT),
+            'timeout': settings.get('timeout', NOT_GIVEN),
+            'response_format': response_format or OMIT,
+            'seed': settings.get('seed', OMIT),
+            'reasoning_effort': settings.get('openai_reasoning_effort', OMIT),
+            'user': settings.get('openai_user', OMIT),
+            'web_search_options': web_search_options or OMIT,
+            'service_tier': settings.get('openai_service_tier', OMIT),
+            'prediction': settings.get('openai_prediction', OMIT),
+            'temperature': settings.get('temperature', OMIT),
+            'top_p': settings.get('top_p', OMIT),
+            'presence_penalty': settings.get('presence_penalty', OMIT),
+            'frequency_penalty': settings.get('frequency_penalty', OMIT),
+            'logit_bias': settings.get('logit_bias', OMIT),
+            'logprobs': settings.get('openai_logprobs', OMIT),
+            'top_logprobs': settings.get('openai_top_logprobs', OMIT),
+            'prompt_cache_key': settings.get('openai_prompt_cache_key', OMIT),
+            'prompt_cache_retention': settings.get('openai_prompt_cache_retention', OMIT),
+            'extra_headers': extra_headers,
+            'extra_body': settings.get('extra_body'),
+        }
+
+        return kwargs
+
+    def _token_count_payload(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        def strip(value: Any) -> Any | None:
+            if value is None or value is OMIT or value is NOT_GIVEN:
+                return None
+            if isinstance(value, dict):
+                stripped_dict: dict[str, Any] = {}
+                for k, v in value.items():
+                    stripped_value = strip(v)
+                    if stripped_value is not None:
+                        stripped_dict[k] = stripped_value
+                return stripped_dict
+            if isinstance(value, list):
+                stripped_list: list[Any] = []
+                for item in value:
+                    stripped_item = strip(item)
+                    if stripped_item is not None:
+                        stripped_list.append(stripped_item)
+                return stripped_list
+            return value
+
+        filtered_kwargs = {k: v for k, v in kwargs.items() if k not in ('extra_headers', 'timeout')}
+        payload = strip(filtered_kwargs)
+        if payload is None:
+            return {}
+        return cast(dict[str, Any], payload)
+
+    def _token_encoding(self) -> Encoding | None:
         try:
-            extra_headers = model_settings.get('extra_headers', {})
-            extra_headers.setdefault('User-Agent', get_user_agent())
-            return await self.client.chat.completions.create(
-                model=self.model_name,
-                messages=openai_messages,
-                parallel_tool_calls=model_settings.get('parallel_tool_calls', OMIT),
-                tools=tools or OMIT,
-                tool_choice=tool_choice or OMIT,
-                stream=stream,
-                stream_options={'include_usage': True} if stream else OMIT,
-                stop=model_settings.get('stop_sequences', OMIT),
-                max_completion_tokens=model_settings.get('max_tokens', OMIT),
-                timeout=model_settings.get('timeout', NOT_GIVEN),
-                response_format=response_format or OMIT,
-                seed=model_settings.get('seed', OMIT),
-                reasoning_effort=model_settings.get('openai_reasoning_effort', OMIT),
-                user=model_settings.get('openai_user', OMIT),
-                web_search_options=web_search_options or OMIT,
-                service_tier=model_settings.get('openai_service_tier', OMIT),
-                prediction=model_settings.get('openai_prediction', OMIT),
-                temperature=model_settings.get('temperature', OMIT),
-                top_p=model_settings.get('top_p', OMIT),
-                presence_penalty=model_settings.get('presence_penalty', OMIT),
-                frequency_penalty=model_settings.get('frequency_penalty', OMIT),
-                logit_bias=model_settings.get('logit_bias', OMIT),
-                logprobs=model_settings.get('openai_logprobs', OMIT),
-                top_logprobs=model_settings.get('openai_top_logprobs', OMIT),
-                prompt_cache_key=model_settings.get('openai_prompt_cache_key', OMIT),
-                prompt_cache_retention=model_settings.get('openai_prompt_cache_retention', OMIT),
-                extra_headers=extra_headers,
-                extra_body=model_settings.get('extra_body'),
-            )
-        except APIStatusError as e:
-            if (status_code := e.status_code) >= 400:
-                raise ModelHTTPError(status_code=status_code, model_name=self.model_name, body=e.body) from e
-            raise  # pragma: lax no cover
-        except APIConnectionError as e:
-            raise ModelAPIError(model_name=self.model_name, message=e.message) from e
+            return encoding_for_model(str(self.model_name))
+        except Exception:
+            try:
+                return get_encoding('cl100k_base')
+            except Exception:
+                return None
 
     def _validate_completion(self, response: chat.ChatCompletion) -> chat.ChatCompletion:
         """Hook that validates chat completions before processing.
