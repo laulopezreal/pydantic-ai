@@ -12,6 +12,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import AnyUrl, BaseModel, ConfigDict, Discriminator, Field, Tag
 from typing_extensions import NotRequired, TypedDict
+from tiktoken import encoding_for_model, get_encoding
 
 from pydantic_ai import (
     Agent,
@@ -33,6 +34,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UnexpectedModelBehavior,
+    UsageLimitExceeded,
     UserError,
     UserPromptPart,
 )
@@ -44,7 +46,7 @@ from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
 from pydantic_ai.result import RunUsage
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from ..conftest import IsDatetime, IsNow, IsStr, TestEnv, try_import
 from .mock_openai import (
@@ -94,6 +96,22 @@ pytestmark = [
     pytest.mark.anyio,
     pytest.mark.vcr,
 ]
+
+
+def _count_tokens(model_name: str, payload: dict[str, Any], encoding: Any | None = None) -> int:
+    json_payload = json.dumps(payload, separators=(',', ':'), ensure_ascii=False)
+    encoding_to_use = encoding
+    if encoding_to_use is None:
+        try:
+            encoding_to_use = encoding_for_model(model_name)
+        except Exception:
+            try:
+                encoding_to_use = get_encoding('cl100k_base')
+            except Exception:
+                encoding_to_use = None
+    if encoding_to_use is None:
+        return len(json_payload)
+    return len(encoding_to_use.encode(json_payload))
 
 
 def test_init():
@@ -193,6 +211,100 @@ async def test_request_simple_usage(allow_model_requests: None):
             output_tokens=1,
         )
     )
+
+
+async def test_openai_count_tokens_text_only():
+    model_name = 'gpt-4o-mini'
+    model = OpenAIChatModel(model_name, provider=OpenAIProvider(api_key='foobar'))
+    messages = [ModelRequest(parts=[UserPromptPart(content='Hello OpenAI')], instructions='Be brief')]
+    params = ModelRequestParameters()
+    openai_settings = cast(OpenAIChatModelSettings, {'openai_reasoning_effort': 'medium'})
+
+    prepared_settings, prepared_params = model.prepare_request(cast(ModelSettings, openai_settings), params)
+    kwargs = await model._build_chat_completion_kwargs(  # type: ignore[reportPrivateUsage]
+        messages, False, cast(OpenAIChatModelSettings, prepared_settings or {}), prepared_params
+    )
+    payload = model._token_count_payload(kwargs)  # type: ignore[reportPrivateUsage]
+
+    assert payload['messages'] == [
+        {'role': 'system', 'content': 'Be brief'},
+        {'role': 'user', 'content': 'Hello OpenAI'},
+    ]
+    assert payload['reasoning_effort'] == 'medium'
+
+    usage = await model.count_tokens(messages, cast(ModelSettings, openai_settings), params)
+    assert usage == RequestUsage(
+        input_tokens=_count_tokens(model_name, payload, model._token_encoding())  # type: ignore[reportPrivateUsage]
+    )
+
+
+async def test_openai_count_tokens_with_tool_calls():
+    model = OpenAIChatModel('gpt-4o-mini', provider=OpenAIProvider(api_key='foobar'))
+    tool_call = ToolCallPart(tool_name='do_math', args={'value': 2}, tool_call_id='call_1')
+    messages = [
+        ModelRequest(parts=[UserPromptPart(content='Use the tool')]),
+        ModelResponse(parts=[tool_call], model_name='gpt-4o-mini'),
+        ModelRequest(parts=[ToolReturnPart(tool_name='do_math', content={'result': 4}, tool_call_id='call_1')]),
+    ]
+    params = ModelRequestParameters(function_tools=[ToolDefinition(name='do_math')])
+
+    prepared_settings, prepared_params = model.prepare_request(None, params)
+    kwargs = await model._build_chat_completion_kwargs(  # type: ignore[reportPrivateUsage]
+        messages, False, cast(OpenAIChatModelSettings, prepared_settings or {}), prepared_params
+    )
+    payload = model._token_count_payload(kwargs)  # type: ignore[reportPrivateUsage]
+
+    assert payload['tools']
+    tool = payload['tools'][0]
+    assert tool['type'] == 'function'
+    assert tool['function']['name'] == 'do_math'
+    assert tool['function']['description'] == ''
+    assert tool['function']['parameters']['type'] == 'object'
+    assistant_messages = [m for m in payload['messages'] if m.get('role') == 'assistant']
+    assert assistant_messages and assistant_messages[0].get('tool_calls')
+    assert payload['tool_choice'] == 'auto'
+
+    usage = await model.count_tokens(messages, None, params)
+    assert usage.input_tokens == _count_tokens(
+        model.model_name, payload, model._token_encoding()  # type: ignore[reportPrivateUsage]
+    )
+
+
+async def test_openai_count_tokens_with_media_parts():
+    model = OpenAIChatModel('gpt-4o-mini', provider=OpenAIProvider(api_key='foobar'))
+    image = BinaryContent(b'\x89PNG', media_type='image/png', vendor_metadata={'detail': 'high'})
+    audio = BinaryContent(b'\x00\x01', media_type='audio/wav')
+    messages = [ModelRequest(parts=[UserPromptPart(content=['Describe the inputs', image, audio])])]
+    params = ModelRequestParameters()
+
+    prepared_settings, prepared_params = model.prepare_request(None, params)
+    kwargs = await model._build_chat_completion_kwargs(  # type: ignore[reportPrivateUsage]
+        messages, False, cast(OpenAIChatModelSettings, prepared_settings or {}), prepared_params
+    )
+    payload = model._token_count_payload(kwargs)  # type: ignore[reportPrivateUsage]
+
+    message_content = payload['messages'][0]['content']
+    assert any(item.get('type') == 'image_url' for item in message_content)
+    assert any(item.get('type') == 'input_audio' for item in message_content)
+
+    usage = await model.count_tokens(messages, None, params)
+    assert usage.input_tokens == _count_tokens(
+        model.model_name, payload, model._token_encoding()  # type: ignore[reportPrivateUsage]
+    )
+
+
+async def test_openai_usage_limits_count_tokens_before_request():
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='done', role='assistant')))
+    model = OpenAIChatModel('gpt-4o-mini', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model)
+
+    with pytest.raises(UsageLimitExceeded, match='input_tokens_limit'):
+        await agent.run(
+            'This request should be counted before sending to the model.',
+            usage_limits=UsageLimits(input_tokens_limit=1, count_tokens_before_request=True),
+        )
+
+    assert get_mock_chat_completion_kwargs(mock_client) == []
 
 
 async def test_openai_chat_image_detail_vendor_metadata(allow_model_requests: None):
