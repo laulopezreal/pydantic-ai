@@ -131,7 +131,9 @@ def gateway_provider(
     Args:
         upstream_provider: The upstream provider to use.
         route: The name of the provider or routing group to use to handle the request. If not provided, the default
-            routing group for the API format will be used.
+            routing group for the API format will be used. You can set
+            `PYDANTIC_AI_GATEWAY_ROUTE` (or the provider-specific
+            `PYDANTIC_AI_GATEWAY_<PROVIDER>_ROUTE`) to override this default.
         api_key: The API key to use for authentication. If not provided, the `PYDANTIC_AI_GATEWAY_API_KEY`
             environment variable will be used if available.
         base_url: The base URL to use for the Gateway. If not provided, the `PYDANTIC_AI_GATEWAY_BASE_URL`
@@ -150,8 +152,13 @@ def gateway_provider(
     http_client.event_hooks = {'request': [_request_hook(api_key)]}
 
     if route is None:
-        # Use the implied providerId as the default route.
-        route = normalize_gateway_provider(upstream_provider)
+        normalized_provider = normalize_gateway_provider(upstream_provider)
+        route = os.getenv(_gateway_route_env_var(normalized_provider)) or os.getenv(
+            'PYDANTIC_AI_GATEWAY_ROUTE', os.getenv('PAIG_ROUTE')
+        )
+        if route is None:
+            # Use the implied providerId as the default route.
+            route = normalized_provider
 
     base_url = _merge_url_path(base_url, route)
 
@@ -216,6 +223,11 @@ def _merge_url_path(base_url: str, path: str) -> str:
         path: The path to merge.
     """
     return base_url.rstrip('/') + '/' + path.lstrip('/')
+
+
+def _gateway_route_env_var(provider: str) -> str:
+    env_provider = provider.upper().replace('-', '_')
+    return f'PYDANTIC_AI_GATEWAY_{env_provider}_ROUTE'
 
 
 def normalize_gateway_provider(provider: str) -> str:

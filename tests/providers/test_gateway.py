@@ -105,6 +105,19 @@ def test_gateway_provider(provider_name: str, provider_cls: type[Provider[Any]],
     assert provider.base_url in (f'{GATEWAY_BASE_URL}/{route}/', f'{GATEWAY_BASE_URL}/{route}')
 
 
+@patch.dict(
+    os.environ,
+    {
+        'PYDANTIC_AI_GATEWAY_API_KEY': 'test-api-key',
+        'PYDANTIC_AI_GATEWAY_BASE_URL': GATEWAY_BASE_URL,
+        'PYDANTIC_AI_GATEWAY_ANTHROPIC_ROUTE': 'anthropic-personal',
+    },
+)
+def test_gateway_provider_route_env_override():
+    provider = gateway_provider('anthropic')
+    assert provider.base_url in (f'{GATEWAY_BASE_URL}/anthropic-personal/', f'{GATEWAY_BASE_URL}/anthropic-personal')
+
+
 @patch.dict(os.environ, {'PYDANTIC_AI_GATEWAY_API_KEY': 'test-api-key'})
 def test_gateway_provider_unknown():
     with raises(snapshot('UserError: Unknown upstream provider: foo')):

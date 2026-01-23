@@ -177,6 +177,11 @@ You can access multiple models with the same API key, as shown in the code snipp
     """
     ```
 
+You can also set the default Gateway route via environment variables when using model strings like
+`gateway/anthropic:claude-sonnet-4-5`. Set `PYDANTIC_AI_GATEWAY_ROUTE` for a global override, or
+`PYDANTIC_AI_GATEWAY_<PROVIDER>_ROUTE` (for example, `PYDANTIC_AI_GATEWAY_ANTHROPIC_ROUTE`) to override
+just one API format.
+
 ### Claude Code
 
 Before you start, log out of Claude Code using `/logout`.
