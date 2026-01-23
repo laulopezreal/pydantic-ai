@@ -153,9 +153,9 @@ def gateway_provider(
 
     if route is None:
         normalized_provider = normalize_gateway_provider(upstream_provider)
-        route = os.getenv(_gateway_route_env_var(normalized_provider)) or os.getenv(
-            'PYDANTIC_AI_GATEWAY_ROUTE', os.getenv('PAIG_ROUTE')
-        )
+        route = os.getenv(_gateway_route_env_var(normalized_provider))
+        if route is None:
+            route = os.getenv('PYDANTIC_AI_GATEWAY_ROUTE', os.getenv('PAIG_ROUTE'))
         if route is None:
             # Use the implied providerId as the default route.
             route = normalized_provider
